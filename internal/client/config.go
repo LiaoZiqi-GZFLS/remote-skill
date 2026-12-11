@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"remote-skill/internal/daemon"
 )
 
 // Host is a configured remote target.
@@ -24,6 +26,8 @@ type Host struct {
 	Shell       string            `json:"shell,omitempty"`
 	Workspace   string            `json:"workspace,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
+	IdleTimeout string            `json:"idle_timeout,omitempty"`
+	MaxSessions *int              `json:"max_sessions,omitempty"`
 	NoProfile   bool              `json:"no_profile,omitempty"`
 	Inline      bool              `json:"inline_sessions,omitempty"`
 	ControlMux  *bool             `json:"control_master,omitempty"`
@@ -53,6 +57,58 @@ func (h *Host) SessionName() string {
 		return "main"
 	}
 	return h.Session
+}
+
+// ParseIdleTimeout accepts a Go duration or "0"/"off" to disable reaping.
+func ParseIdleTimeout(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return daemon.DefaultIdleTimeout, nil
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "none", "disabled":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid idle timeout %q: use a duration such as 24h, or 0 to disable", raw)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("idle timeout must not be negative")
+	}
+	return d, nil
+}
+
+// NormalizeIdleTimeout stores a canonical duration string.
+func NormalizeIdleTimeout(raw string) (string, error) {
+	d, err := ParseIdleTimeout(raw)
+	if err != nil {
+		return "", err
+	}
+	if d == 0 {
+		return "0", nil
+	}
+	return d.String(), nil
+}
+
+// EffectiveIdleTimeout applies the safe default to older host configs.
+func (h *Host) EffectiveIdleTimeout() time.Duration {
+	d, err := ParseIdleTimeout(h.IdleTimeout)
+	if err != nil {
+		return daemon.DefaultIdleTimeout
+	}
+	return d
+}
+
+// EffectiveMaxSessions applies the safe default to older host configs.
+func (h *Host) EffectiveMaxSessions() int {
+	if h.MaxSessions == nil {
+		return daemon.DefaultMaxSessions
+	}
+	if *h.MaxSessions < 0 {
+		return 0
+	}
+	return *h.MaxSessions
 }
 
 // SocketPath is the daemon socket on the remote host.
@@ -239,8 +295,18 @@ func (h *Host) Describe() string {
 	if h.Version != "" {
 		parts = append(parts, "rskilld "+h.Version)
 	}
+	parts = append(parts,
+		"idle="+durationLabel(h.EffectiveIdleTimeout()),
+		"max="+strconv.Itoa(h.EffectiveMaxSessions()))
 	if !h.LastSeen.IsZero() {
 		parts = append(parts, "last seen "+h.LastSeen.Format(time.RFC3339))
 	}
 	return strings.Join(parts, "  ")
+}
+
+func durationLabel(d time.Duration) string {
+	if d <= 0 {
+		return "off"
+	}
+	return d.String()
 }

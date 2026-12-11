@@ -9,6 +9,9 @@ build: pack
 > $(GO) build -trimpath -o dist/rsk ./cmd/rsk
 > $(GO) build -trimpath -o dist/rskilld ./cmd/rskilld
 
+release-assets:
+> ./build.sh
+
 test:
 > $(GO) test ./...
 
@@ -24,4 +27,4 @@ e2e:
 clean:
 > rm -rf dist internal/assets/bin/rskilld_*
 
-.PHONY: pack build test vet fmt e2e clean
+.PHONY: pack build release-assets test vet fmt e2e clean

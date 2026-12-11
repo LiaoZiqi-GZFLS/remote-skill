@@ -35,8 +35,12 @@
 - 远程文件原语：有界读取、原子写入、精确 patch 和 JSON 目录列表
 - 双向端口转发：`--remote` 让服务器监听并把连接送回本机（`ssh -R`）
 - 机器重启后仍可恢复上下文：工作目录、已导出环境变量、滚动缓冲、命令历史落盘
-- 远端除 Linux/macOS/FreeBSD 外支持 **Windows**（虚拟会话，见下）
+- 远端除 Linux/macOS/FreeBSD 外支持 **Windows amd64/arm64**（虚拟会话，见下）
 - 下载流式解包（大文件不占内存）；端口转发会自动重连
+- 默认保护资源：空闲 24h 的会话自动回收，每台主机最多保留 64 个会话；
+  自动回收会保留会话快照，可预览并批量清理历史空闲会话
+- 明确更新：后台每 24h 检查一次 GitHub Release，发现新版本只提示；
+  `rsk upgrade` 先验证 Ed25519 校验和签名，再校验 SHA-256 和新二进制版本
 - 为 Agent 设计：`--json` 结构化输出、`--timeout` 兜底、`--detach` 跑服务、
   退出码原样透传
 
@@ -76,6 +80,8 @@ rsk put devbox ./src /home/me/project/src --recursive
 rsk get devbox /home/me/project/dist/app ./dist/app
 rsk logs devbox --tail 20000
 rsk status devbox
+rsk version --check
+rsk upgrade
 rsk down devbox
 ```
 
@@ -97,6 +103,9 @@ rsk down devbox
 | `rsk ps <host>` / `rsk kill <host> <job-id>` | 列出 / 停止 `--detach` 后台作业 |
 | `rsk logs <host> [--follow]` | 查看/跟随会话终端输出 |
 | `rsk status <host> [--json]` | 守护进程与会话状态 |
+| `rsk prune <host> [--older-than 24h]` | 批量停止超时且空闲的会话；先加 `--dry-run` 预览 |
+| `rsk version [--check] [--json]` | 查看客户端版本；`--check` 主动检查 GitHub |
+| `rsk upgrade [--dry-run] [--force]` | 校验并安装最新稳定客户端 |
 | `rsk forward <host> <spec>` | 本地端口转发到服务器侧目标 |
 | `rsk forward <host> <spec> --detach` | 后台转发；断线或守护进程重启后自动重连 |
 | `rsk forward <host> <spec> --remote` | 反向转发：服务器监听，连回本机服务（`ssh -R`） |
@@ -108,6 +117,9 @@ rsk down devbox
 
 常用开关：`--session`、`--timeout`、`--wait`、`--cwd`、`--env`、`--json`、
 `--detach`、`--tty`、`--inline`、`--user`、`--port`、`--identity`、`--ssh-arg`、`--verbose`。
+`rsk up` 额外接受 `--idle-timeout 24h`（`0` 关闭）和 `--max-sessions 64`
+（`0` 关闭），用于控制每台主机的资源上限。
+运行中的守护进程需要 `rsk up <host> --restart` 才能应用修改后的限制。
 `--broker` 会复用一个本地常驻 SSH 连接：实测命令从 ~1.9s 降到 ~0.13s。
 目前为实验特性（守护进程/会话反复重启时仍有边缘竞态），默认关闭；
 需要时用 `rsk exec <host> --broker -- <cmd>` 或设置 `RSK_BROKER=1`。
@@ -115,6 +127,7 @@ rsk down devbox
 因此会延续到后续命令；`--shell`/`--no-profile` 只影响新建会话，`--inline`
 只在启动守护进程时生效。只有 `rsk up` 会把它们写进主机配置作为默认值。
 完整说明见 [skills/remote-workspace/reference/cli.md](skills/remote-workspace/reference/cli.md)。
+更新检查与发布流程见 [docs/release-policy.md](docs/release-policy.md)。
 
 ## 远程文件原语
 
@@ -240,10 +253,15 @@ rsk logout devbox           # 删除已保存的密码
   `cd` 与 `$env:X` 通过快照跨命令保留
 - 会话是 pty 语义：stdout/stderr 合并，可能出现颜色转义（与真实终端一致）
 - 一个会话同时只跑一条命令；并行请用 `--session`
+- 默认最多 64 个会话；超出时 `rsk` 会拒绝新建，避免 Agent 因批量并行
+  任务无限积累 keeper。空闲 24h 的会话会被自动停止；正在运行或仍有订阅者的
+  会话不会回收，被回收会话的 cwd、环境、历史和最近输出会保留到下次使用
 - 会话独立于守护进程，但仍在同一台机器上：机器重启会丢会话（`rsk exec` 会自动
   重建，并从快照恢复已导出环境变量）
 - `rsk up --inline` 可退回旧行为（会话在守护进程内，随其退出而结束）
 - 会话由同名 socket 标识，名字相同的会话不能在同一台机器上并存
+- 自动更新检查只提示，不会静默升级；设置 `RSK_NO_UPDATE_CHECK=1` 可关闭。
+  显式升级会保留 `rsk.old`/`rsk.exe.old` 备份
 
 ## 开发与测试
 
@@ -251,6 +269,8 @@ rsk logout devbox           # 删除已保存的密码
 go test ./...                                   # 单元测试
 go run ./tools/pack                             # 交叉编译远程端并内嵌
 go build -o dist/rsk ./cmd/rsk
+pwsh build.ps1 -All -SigningKey <key-file>       # Windows：资产、校验和及签名
+RSK_RELEASE_SIGNING_KEY_FILE=<key-file> ./build.sh # Linux/macOS：同上
 
 # 端到端：对真实 ssh 服务器跑 20 项行为验证
 pwsh test/e2e.ps1 -Target <ip> -User <user> -Key <path-to-key>
@@ -271,8 +291,12 @@ internal/daemon/  会话（pty、fd3 完成信号、中断）、服务端分发�
                   会话 keeper（独立进程）、守护进程代理路由、状态快照
 internal/client/  ssh 传输、引导上传、RPC 客户端、交互 attach、端口转发
 internal/transfer/ tar 打包与安全解包
+internal/update/  更新检查、GitHub Release 校验与客户端升级
 internal/assets/  内嵌的 rskilld 二进制
 tools/pack/       交叉编译并内嵌
+tools/releasesign/ Ed25519 Release 校验和签名工具
 skills/remote-workspace/  Agent Skill
 test/e2e.ps1      端到端测试
+docs/release-policy.md  版本、Release、自动检查和升级规范
+.github/workflows/  Linux/Windows CI 与 tag 驱动的 Release 发布
 ```

@@ -6,6 +6,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"remote-skill/internal/daemon"
 )
 
 func TestParseTarget(t *testing.T) {
@@ -70,6 +73,9 @@ func TestConfigRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := &Host{Target: "example.com", User: "me", Port: 2222, RemoteHome: "/home/me"}
+	maxSessions := 12
+	host.IdleTimeout = "36h"
+	host.MaxSessions = &maxSessions
 	cfg.Put(host)
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
@@ -85,10 +91,73 @@ func TestConfigRoundTrip(t *testing.T) {
 	if got.Port != 2222 || got.SocketPath() != "/home/me/.rsk/run/rskd.sock" {
 		t.Fatalf("unexpected host: %+v", got)
 	}
+	if got.EffectiveIdleTimeout() != 36*time.Hour || got.EffectiveMaxSessions() != 12 {
+		t.Fatalf("limits did not round-trip: %+v", got)
+	}
 	if info, err := os.Stat(reloaded.path); err != nil {
 		t.Fatal(err)
 	} else if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("config file is too permissive: %v", info.Mode())
+	}
+}
+
+func TestIdleTimeoutParsing(t *testing.T) {
+	cases := map[string]time.Duration{
+		"":         daemon.DefaultIdleTimeout,
+		"24h":      24 * time.Hour,
+		"90m":      90 * time.Minute,
+		"0":        0,
+		"off":      0,
+		"disabled": 0,
+	}
+	for in, want := range cases {
+		got, err := ParseIdleTimeout(in)
+		if err != nil {
+			t.Fatalf("ParseIdleTimeout(%q): %v", in, err)
+		}
+		if got != want {
+			t.Errorf("ParseIdleTimeout(%q) = %s want %s", in, got, want)
+		}
+	}
+	if _, err := ParseIdleTimeout("-1h"); err == nil {
+		t.Error("negative idle timeout should fail")
+	}
+	if _, err := ParseIdleTimeout("tomorrow"); err == nil {
+		t.Error("invalid duration should fail")
+	}
+}
+
+func TestHostLimitDefaults(t *testing.T) {
+	host := &Host{}
+	if got := host.EffectiveIdleTimeout(); got != daemon.DefaultIdleTimeout {
+		t.Fatalf("default idle timeout = %s", got)
+	}
+	if got := host.EffectiveMaxSessions(); got != daemon.DefaultMaxSessions {
+		t.Fatalf("default max sessions = %d", got)
+	}
+	disabled := 0
+	host.MaxSessions = &disabled
+	if got := host.EffectiveMaxSessions(); got != 0 {
+		t.Fatalf("disabled max sessions = %d", got)
+	}
+}
+
+func TestDaemonLimitFlagsAreForwarded(t *testing.T) {
+	host := &Host{}
+	client := NewClient(host, nil)
+	got := strings.Join(client.daemonLimitFlags(), " ")
+	want := "--idle-timeout 24h0m0s --max-sessions 64"
+	if got != want {
+		t.Fatalf("daemon limit flags = %q want %q", got, want)
+	}
+
+	maxSessions := 0
+	host.IdleTimeout = "0"
+	host.MaxSessions = &maxSessions
+	got = strings.Join(client.daemonLimitFlags(), " ")
+	want = "--idle-timeout 0s --max-sessions 0"
+	if got != want {
+		t.Fatalf("disabled daemon limit flags = %q want %q", got, want)
 	}
 }
 

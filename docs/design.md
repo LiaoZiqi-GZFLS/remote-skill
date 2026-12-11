@@ -8,6 +8,7 @@
 - 连接断开不丢工作
 - 明确的退出码与结构化输出
 - 不引入新的信任面（仍走 SSH，不开放网络端口）
+- 持久会话有明确生命周期，资源占用不会随临时 `--session` 无限增长
 
 ## 进程模型
 
@@ -31,6 +32,9 @@
 * keeper 的 socket 与元数据在 `~/.rsk/run/sessions/<name>.sock|.json`，
   元数据含 pid、版本、api、binary sha，用于接管与清理。
 * 守护进程日志：`~/.rsk/log/rskd.log`（超过 8MB 轮转一次）。
+* 守护进程每 30s 检查一次空闲会话；新安装默认 24h 未活动后回收，同时默认
+  最多允许 64 个会话。两个限制都可通过 `rsk up --idle-timeout/--max-sessions`
+  调整，`0` 表示关闭。
 
 ### 为什么把会话挪出守护进程
 
@@ -113,7 +117,23 @@ __rsk_run()  { ... cd "$3" ...; eval "$2"; __rsk_emit "$1" "$?"; export -p > 状
 
 每个会话有一个令牌，同一时刻只允许一条命令，避免多条命令在同一个 shell 里交错。
 `--wait` 控制等待时长（默认 30s），超时返回 `busy`。要真并行就开多个会话
-（`--session build`），守护进程支持任意数量会话。
+（`--session build`）。守护进程默认将总数限制为 64，创建路径用互斥锁串行化，
+避免并发 `session.open` 绕过上限。
+
+### 资源保护与清理
+
+keeper 不应该无限累积。守护进程提供两层独立保护：
+
+* **空闲回收**：janitor 每 30s 扫描，比较 `LastActive` 与配置的 TTL；只有
+  `busy=false` 且 `subscribers=0` 的会话才会被并行回收（8 个 worker）。
+  回收走 keeper 的休眠路径，保留 cwd、环境、历史和滚动输出；再次使用同名会话
+  时按机器重启后的恢复逻辑重建。
+* **硬上限**：创建新会话前统计仍存活的 keeper；达到 `MaxSessions` 时返回
+  `conflict`，已有会话不删除。这样突发并发会被挡住，而不会被静默杀进程。
+
+`rsk prune --older-than DUR --dry-run` 可以先用与 janitor 相同的筛选条件预览，
+再去掉 `--dry-run` 批量停止。prune 和 `rsk down --session` 一样属于显式停止，
+会同时忘记该会话的状态快照；这与 janitor 的休眠回收不同。
 
 ## 文件传输
 
@@ -147,6 +167,23 @@ keeper 会周期性（以及每条命令完成后、按 2s 节流）把会话状
 文件，于是 `rsk logs`、`pwd`、`history` 都能看到重启前的内容。机器重启会丢进程，
 但不再丢上下文。
 
+## 客户端更新
+
+自动更新检查与升级是两个严格分离的路径：
+
+* 普通命令只读取 `~/.rsk/update.json`。超过 24h 时拉起隐藏的
+  `rsk __update-check` 子进程；子进程请求 GitHub `releases/latest` 后写回缓存，
+  前台命令不等待网络。缓存发现新版本时只在 `stderr` 提示，最多每天一次。
+* `rsk version --check` 是显式前台检查，网络错误会直接返回给用户。
+* `rsk upgrade` 才允许下载。它要求 Release 提供平台资产和 `SHA256SUMS.txt`，
+  先验证 `SHA256SUMS.txt.sig` 的 Ed25519 签名，校验哈希后执行临时二进制的
+  `version`，再原子替换当前客户端。
+* Unix 使用硬链接或副本保留 `rsk.old`；Windows 由隐藏 helper 等待当前进程退出后
+  替换，失败则恢复 `rsk.exe.old`。
+
+自动检查不会静默安装、降级或重启任何远端 daemon。完整发布要求见
+[release-policy.md](release-policy.md)。
+
 ## Windows 远端
 
 Windows 没有可用的 ConPTY（creack/pty 在 Windows 是空实现），因此 Windows 会话
@@ -165,7 +202,7 @@ AF_UNIX socket 在 Windows 上同样可用；二进制经 scp 上传，并在旁
 帧:  [4 字节大端长度][JSON 信封]
 信封: {t: hello|welcome|req|res|ev|bye, id, m, p, r, e, c, d, x}
 事件通道: out(输出) in(输入/上传) eof done error signal meta
-方法: info ping session.open/list/close/attach/resize/signal/scrollback
+方法: info ping session.open/list/close/terminate/attach/resize/signal/scrollback
       exec file.put file.get file.list tunnel.open daemon.shutdown
 ```
 
@@ -186,7 +223,9 @@ AF_UNIX socket 在 Windows 上同样可用；二进制经 scp 上传，并在旁
 | 命令 `exit` 掉 shell | 会话标记 closed；下次 exec 自动重建并 cd 回原目录 |
 | 远端构建版本不一致 | 客户端打印一行提示并自动重启守护进程 |
 | ssh 主机密钥未确认 | 明确提示先手工 `ssh <host>` 一次 |
-| 显式停止会话 | `session.close` → 关闭 shell 并删除 `~/.rsk/state/<name>.env` 快照 |
+| 显式停止会话 | `session.terminate` → keeper 管理器关闭并等待进程退出，删除状态快照 |
+| 会话超过空闲 TTL | janitor 自动停止 keeper；正在运行或仍有订阅者时跳过 |
+| 达到会话硬上限 | 拒绝创建新会话并返回 `conflict`，建议先用 `rsk prune --dry-run` 检查 |
 | keeper 进程被杀 | 下次使用同名会话时重建；环境变量从快照恢复 |
 
 ## 未做与路线图

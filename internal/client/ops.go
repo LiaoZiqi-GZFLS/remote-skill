@@ -412,7 +412,7 @@ func (c *Client) Status(ctx context.Context) (*daemon.HostInfo, error) {
 
 // CloseSession terminates a session.
 func (c *Client) CloseSession(ctx context.Context, session string) error {
-	return c.Call(ctx, proto.MethodSessionClose, map[string]any{"session": c.SessionName(session)}, nil)
+	return c.Call(ctx, proto.MethodSessionTerminate, map[string]any{"session": c.SessionName(session)}, nil)
 }
 
 // Shutdown stops the remote daemon. Sessions keep running unless killSessions

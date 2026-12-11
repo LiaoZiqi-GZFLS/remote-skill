@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
 
 var defaultPlatforms = []string{
@@ -27,12 +28,21 @@ var defaultPlatforms = []string{
 	"darwin/arm64",
 	"freebsd/amd64",
 	"windows/amd64",
+	"windows/arm64",
 }
 
 func main() {
 	platforms := flag.String("platforms", "", "comma separated GOOS/GOARCH list")
 	keepDebug := flag.Bool("debug", false, "keep debug info")
+	commit := flag.String("commit", os.Getenv("GITHUB_SHA"), "source commit embedded in binaries")
+	buildTime := flag.String("build-time", "", "UTC build timestamp embedded in binaries")
 	flag.Parse()
+	if *buildTime == "" {
+		*buildTime = time.Now().UTC().Format(time.RFC3339)
+	}
+	if *commit == "" {
+		*commit = "dev"
+	}
 
 	list := defaultPlatforms
 	if *platforms != "" {
@@ -50,7 +60,11 @@ func main() {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		fatal(err)
 	}
-	ldflags := "-X remote-skill/internal/version.Version=" + version
+	ldflags := strings.Join([]string{
+		"-X remote-skill/internal/version.Version=" + version,
+		"-X remote-skill/internal/version.Commit=" + *commit,
+		"-X remote-skill/internal/version.BuildTime=" + *buildTime,
+	}, " ")
 	if !*keepDebug {
 		ldflags = "-s -w " + ldflags
 	}

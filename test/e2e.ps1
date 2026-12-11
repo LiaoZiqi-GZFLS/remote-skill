@@ -149,6 +149,8 @@ Check "a second session is independent" {
     $json = $r.Output | ConvertFrom-Json
     $names = ($json.sessions | ForEach-Object { $_.name }) -join ","
     Assert-True ($names -match "main" -and $names -match "side") "sessions: $names"
+    Assert-True ($json.idle_timeout_sec -eq 86400) "idle timeout was not forwarded: $($json.idle_timeout_sec)"
+    Assert-True ($json.max_sessions -eq 64) "session limit was not forwarded: $($json.max_sessions)"
     Invoke-Rsk (@("exec", $Target, "--session", "side") + $sshArgs + @("--", "pwd")) | Out-Null
 }
 

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"remote-skill/internal/client"
 	"remote-skill/internal/daemon"
 	"remote-skill/internal/proto"
+	"remote-skill/internal/update"
 	"remote-skill/internal/version"
 )
 
@@ -49,13 +51,15 @@ usage:
   rsk kill <host> <job-id>               stop a background job
   rsk logs <host> [flags]                show recent session output
   rsk status <host> [flags]              daemon and session status
+  rsk prune <host> [flags]               stop idle sessions in bulk
   rsk forward <host> <spec>              forward a local port to the server
   rsk down <host> [flags]                stop the remote daemon
   rsk doctor <host>                      diagnose connectivity and versions
   rsk login <host> [--password-stdin]    store a password (DPAPI) for password-only hosts
   rsk logout <host>                      forget the stored password
   rsk hosts                              list configured hosts
-  rsk version                            print the client version
+  rsk version [--check] [--json]         print the client version / check GitHub
+  rsk upgrade [--dry-run] [--force]      install the latest stable client
 
 common flags:
   --session NAME    session to use (default "main")
@@ -73,6 +77,7 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
+	autoUpdate := startAutoUpdateCheck(cmd, args)
 	var err error
 	switch cmd {
 	case "up", "connect":
@@ -107,6 +112,8 @@ func main() {
 		err = cmdLogs(args)
 	case "status":
 		err = cmdStatus(args)
+	case "prune":
+		err = cmdPrune(args)
 	case "forward", "fwd":
 		err = cmdForward(args)
 	case "down", "stop":
@@ -122,8 +129,11 @@ func main() {
 	case "hosts":
 		err = cmdHosts(args)
 	case "version", "--version", "-v":
-		fmt.Printf("rsk %s (api %d)\n", version.Version, proto.APIVersion)
-		return
+		err = cmdVersion(args)
+	case "upgrade":
+		err = cmdUpgrade(args)
+	case "__update-check":
+		err = update.RunBackgroundCheck()
 	case "help", "--help", "-h":
 		fmt.Print(usage)
 		return
@@ -131,12 +141,35 @@ func main() {
 		fmt.Fprintf(os.Stderr, "rsk: unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
 	}
+	if err == nil {
+		printAutoUpdateCheck(autoUpdate)
+	}
 	if err != nil {
 		if code, ok := err.(exitCode); ok {
 			os.Exit(int(code))
 		}
 		fmt.Fprintf(os.Stderr, "rsk: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func startAutoUpdateCheck(cmd string, args []string) *update.Status {
+	switch cmd {
+	case "help", "--help", "-h", "version", "--version", "-v", "upgrade", "__update-check", "__broker":
+		return nil
+	}
+	for _, arg := range args {
+		if arg == "--json" || strings.HasPrefix(arg, "--json=") {
+			return nil
+		}
+	}
+	return update.StartAutoCheck()
+}
+
+func printAutoUpdateCheck(status *update.Status) {
+	if prompt := status.Prompt(); prompt != "" {
+		fmt.Fprintln(os.Stderr, prompt)
+		update.MarkNotified()
 	}
 }
 
@@ -389,10 +422,12 @@ func cmdUp(args []string) error {
 	var hf hostFlags
 	hf.bind(cf.fs)
 	var (
-		workspace = cf.fs.String("workspace", "", "directory to make the session working directory")
-		alias     = cf.fs.String("name", "", "name to store the host under")
-		restart   = cf.fs.Bool("restart", false, "restart the remote daemon")
-		force     = cf.fs.Bool("force", false, "re-upload the client binary")
+		workspace   = cf.fs.String("workspace", "", "directory to make the session working directory")
+		alias       = cf.fs.String("name", "", "name to store the host under")
+		idleTimeout = cf.fs.String("idle-timeout", "", "close sessions unused for this long (default 24h; 0 disables)")
+		maxSessions = cf.fs.Int("max-sessions", -1, "maximum sessions on this host (default 64; 0 disables)")
+		restart     = cf.fs.Bool("restart", false, "restart the remote daemon")
+		force       = cf.fs.Bool("force", false, "re-upload the client binary")
 	)
 	pos, err := cf.parse(args)
 	if err != nil {
@@ -417,9 +452,26 @@ func cmdUp(args []string) error {
 	if *workspace != "" {
 		host.Workspace = *workspace
 	}
+	oldIdle := host.EffectiveIdleTimeout()
+	oldMax := host.EffectiveMaxSessions()
+	if *idleTimeout != "" {
+		normalized, err := client.NormalizeIdleTimeout(*idleTimeout)
+		if err != nil {
+			return err
+		}
+		host.IdleTimeout = normalized
+	}
+	if *maxSessions < -1 {
+		return fmt.Errorf("--max-sessions must be 0 or greater")
+	}
+	if *maxSessions >= 0 {
+		n := *maxSessions
+		host.MaxSessions = &n
+	}
+	limitsChanged := oldIdle != host.EffectiveIdleTimeout() || oldMax != host.EffectiveMaxSessions()
 	hf.persistTo(host)
 	opts := hf.connectOptions()
-	opts.Restart = *restart
+	opts.Restart = *restart || limitsChanged
 	opts.Force = *force
 	c := client.NewClient(host, cfg)
 	c.Verbose = hf.verbose
@@ -474,6 +526,9 @@ func cmdUp(args []string) error {
 	} else {
 		fmt.Printf("lifetime  persistent; `rsk down %s` keeps sessions running\n", host.Name)
 	}
+	fmt.Printf("limits    idle=%s max=%d\n",
+		displayDuration(host.EffectiveIdleTimeout()),
+		host.EffectiveMaxSessions())
 	return nil
 }
 
@@ -1216,8 +1271,12 @@ func cmdStatus(args []string) error {
 	}
 	fmt.Printf("host      %s (%s)\n", c.Host.Name, c.Host.Spec())
 	fmt.Printf("server    %s/%s user=%s pid=%d\n", info.OS, info.Arch, info.User, info.PID)
-	fmt.Printf("daemon    rskilld %s api=%d uptime=%s\n", info.Version, info.API, (time.Duration(info.UptimeSec) * time.Second).Round(time.Second))
+	fmt.Printf("daemon    rskilld %s api=%d uptime=%s commit=%s\n",
+		info.Version, info.API, (time.Duration(info.UptimeSec) * time.Second).Round(time.Second), info.Commit)
 	fmt.Printf("socket    %s\n", info.Socket)
+	fmt.Printf("limits    idle=%s max=%d\n",
+		displayDuration(time.Duration(info.IdleTimeoutSec)*time.Second),
+		info.MaxSessions)
 	if c.Host.Inline {
 		fmt.Printf("sessions  inline (die with the daemon)\n")
 	} else {
@@ -1245,6 +1304,280 @@ func cmdStatus(args []string) error {
 			restored = "restored=" + s.RestoredAt.Format("2006-01-02 15:04")
 		}
 		fmt.Printf("  %-12s %-8s pid=%-6d cwd=%s %s %s\n", s.Name, state, s.PID, s.Cwd, last, restored)
+	}
+	return nil
+}
+
+type pruneSessionResult struct {
+	Name       string    `json:"name"`
+	PID        int       `json:"pid"`
+	Cwd        string    `json:"cwd"`
+	LastActive time.Time `json:"last_active"`
+	Stopped    bool      `json:"stopped"`
+	Error      string    `json:"error,omitempty"`
+}
+
+func cmdPrune(args []string) error {
+	cf := newCmdFlags("prune")
+	var hf hostFlags
+	hf.bind(cf.fs)
+	older := cf.fs.Duration("older-than", 0, "only stop sessions idle for at least this long (default: host idle timeout)")
+	dryRun := cf.fs.Bool("dry-run", false, "show matching sessions without stopping them")
+	asJSON := cf.fs.Bool("json", false, "machine readable output")
+	pos, err := cf.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: rsk prune <host> [--older-than 24h] [--dry-run] [--json]")
+	}
+	ctx, cancel := withSignalContext()
+	defer cancel()
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return err
+	}
+	// Do not pass session-shaping flags here: prune must not create a session.
+	c, err := newClient(ctx, cfg, &hf, pos[0], client.ConnectOptions{Quiet: hf.quiet})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	age := *older
+	if age == 0 {
+		age = c.Host.EffectiveIdleTimeout()
+	}
+	if age <= 0 {
+		return fmt.Errorf("idle timeout is disabled; pass --older-than with an explicit duration")
+	}
+	info, err := c.Status(ctx)
+	if err != nil {
+		return err
+	}
+	cutoff := time.Now().Add(-age)
+	results := make([]pruneSessionResult, 0)
+	for _, sess := range info.Sessions {
+		if sess.Busy || sess.Closed || sess.Subscribers > 0 {
+			continue
+		}
+		last := sess.LastActive
+		if last.IsZero() {
+			last = sess.StartedAt
+		}
+		if last.IsZero() || !last.Before(cutoff) {
+			continue
+		}
+		results = append(results, pruneSessionResult{
+			Name:       sess.Name,
+			PID:        sess.PID,
+			Cwd:        sess.Cwd,
+			LastActive: last,
+		})
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].LastActive.Equal(results[j].LastActive) {
+			return results[i].Name < results[j].Name
+		}
+		return results[i].LastActive.Before(results[j].LastActive)
+	})
+
+	if !*dryRun && len(results) > 0 {
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		workers := 8
+		if len(results) < workers {
+			workers = len(results)
+		}
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					err := c.CloseSession(ctx, results[idx].Name)
+					if err != nil {
+						results[idx].Error = err.Error()
+					} else {
+						results[idx].Stopped = true
+					}
+				}
+			}()
+		}
+		for idx := range results {
+			jobs <- idx
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	if *asJSON {
+		out := struct {
+			Host        string               `json:"host"`
+			OlderThanS  int64                `json:"older_than_sec"`
+			DryRun      bool                 `json:"dry_run"`
+			Sessions    []pruneSessionResult `json:"sessions"`
+			FailedCount int                  `json:"failed_count"`
+		}{
+			Host:       c.Host.Name,
+			OlderThanS: int64(age.Seconds()),
+			DryRun:     *dryRun,
+			Sessions:   results,
+		}
+		for _, result := range results {
+			if result.Error != "" {
+				out.FailedCount++
+			}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(out); err != nil {
+			return err
+		}
+	} else if len(results) == 0 {
+		fmt.Printf("no idle sessions older than %s on %s\n", displayDuration(age), c.Host.Name)
+	} else {
+		for _, result := range results {
+			switch {
+			case *dryRun:
+				fmt.Printf("would stop  %-20s pid=%-7d last=%s cwd=%s\n",
+					result.Name, result.PID, result.LastActive.Format(time.RFC3339), result.Cwd)
+			case result.Error != "":
+				fmt.Printf("failed      %-20s %s\n", result.Name, result.Error)
+			default:
+				fmt.Printf("stopped     %-20s pid=%-7d last=%s\n",
+					result.Name, result.PID, result.LastActive.Format(time.RFC3339))
+			}
+		}
+	}
+	failed := 0
+	for _, result := range results {
+		if result.Error != "" {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d matching session(s) could not be stopped", failed, len(results))
+	}
+	return nil
+}
+
+func cmdVersion(args []string) error {
+	cf := newCmdFlags("version")
+	check := cf.fs.Bool("check", false, "check GitHub for the latest stable release")
+	asJSON := cf.fs.Bool("json", false, "machine readable output")
+	pos, err := cf.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: rsk version [--check] [--json]")
+	}
+
+	status := update.CachedStatus()
+	if *check {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		status, err = update.CheckNow(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	out := struct {
+		Version         string `json:"version"`
+		API             int    `json:"api"`
+		Commit          string `json:"commit,omitempty"`
+		BuildTime       string `json:"build_time,omitempty"`
+		Latest          string `json:"latest,omitempty"`
+		UpdateAvailable bool   `json:"update_available"`
+		ReleaseURL      string `json:"release_url,omitempty"`
+	}{
+		Version:   version.Version,
+		API:       proto.APIVersion,
+		Commit:    version.Commit,
+		BuildTime: version.BuildTime,
+	}
+	if status != nil {
+		out.Latest = status.Latest
+		out.UpdateAvailable = status.UpdateReady
+		out.ReleaseURL = status.ReleaseURL
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+	fmt.Printf("rsk %s (api %d)\n", version.Version, proto.APIVersion)
+	if version.Commit != "" && version.Commit != "dev" {
+		fmt.Printf("build     %s %s\n", version.Commit, version.BuildTime)
+	}
+	if *check {
+		if status.UpdateReady {
+			fmt.Printf("latest    v%s (update available)\n", status.Latest)
+			fmt.Printf("upgrade   rsk upgrade\n")
+		} else if update.IsNewer(status.Latest, status.Current) {
+			fmt.Printf("latest    v%s (local build is ahead)\n", status.Latest)
+		} else {
+			fmt.Printf("latest    v%s (up to date)\n", status.Latest)
+		}
+		if status.ReleaseURL != "" {
+			fmt.Printf("release   %s\n", status.ReleaseURL)
+		}
+	} else if status != nil {
+		fmt.Fprintln(os.Stderr, status.Prompt())
+		update.MarkNotified()
+	}
+	return nil
+}
+
+func cmdUpgrade(args []string) error {
+	cf := newCmdFlags("upgrade")
+	force := cf.fs.Bool("force", false, "reinstall the latest release even when versions match")
+	dryRun := cf.fs.Bool("dry-run", false, "check and select the asset without downloading it")
+	asJSON := cf.fs.Bool("json", false, "machine readable output")
+	pos, err := cf.parse(args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: rsk upgrade [--dry-run] [--force] [--json]")
+	}
+	base, cancelSignal := withSignalContext()
+	defer cancelSignal()
+	ctx, cancel := context.WithTimeout(base, 10*time.Minute)
+	defer cancel()
+	result, err := update.Upgrade(ctx, update.UpgradeOptions{Force: *force, DryRun: *dryRun})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(result)
+	}
+	if result.UpToDate {
+		fmt.Printf("rsk %s is up to date (latest v%s)\n", result.Current, result.Latest)
+		return nil
+	}
+	fmt.Printf("current   v%s\n", result.Current)
+	fmt.Printf("latest    v%s\n", result.Latest)
+	fmt.Printf("asset     %s\n", result.Asset)
+	fmt.Printf("sha256    %s\n", result.SHA256)
+	if result.DryRun {
+		fmt.Printf("download  %s\n", result.AssetURL)
+		fmt.Println("dry run: nothing was installed")
+		return nil
+	}
+	if result.Scheduled {
+		fmt.Println("downloaded and verified; replacement completes after this process exits")
+		fmt.Printf("target    %s\n", result.Target)
+		if result.HelperLog != "" {
+			fmt.Printf("log       %s\n", result.HelperLog)
+		}
+		return nil
+	}
+	fmt.Printf("installed %s\n", result.Target)
+	if result.Backup != "" {
+		fmt.Printf("backup    %s\n", result.Backup)
 	}
 	return nil
 }
@@ -1555,7 +1888,8 @@ func cmdDoctor(args []string) error {
 	info := c.HostInfo()
 	fmt.Printf("bootstrap ok (%.0f ms)\n", float64(time.Since(start).Milliseconds()))
 	fmt.Printf("binary    %s\n", host.RemoteBin)
-	fmt.Printf("daemon    rskilld %s api=%d os=%s/%s socket=%s\n", info.Version, info.API, info.OS, info.Arch, info.Socket)
+	fmt.Printf("daemon    rskilld %s api=%d os=%s/%s commit=%s socket=%s\n",
+		info.Version, info.API, info.OS, info.Arch, info.Commit, info.Socket)
 	var sb strings.Builder
 	res, err := c.Exec(ctx, daemon.ExecRequest{Session: c.SessionName(hf.session), Cmd: "echo rsk-doctor-ok && pwd"}, &sb)
 	if err != nil {
@@ -1784,4 +2118,11 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func displayDuration(d time.Duration) string {
+	if d <= 0 {
+		return "off"
+	}
+	return d.String()
 }

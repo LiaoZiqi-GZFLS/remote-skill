@@ -1,0 +1,85 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: true
+
+      - name: Verify version and tag
+        shell: bash
+        run: |
+          version="$(sed -n 's/^var Version = "\(.*\)"/\1/p' internal/version/version.go)"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main
+
+      - name: Test
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Build release assets
+        run: ./build.sh
+
+      - name: Sign checksums
+        env:
+          RSK_RELEASE_SIGNING_KEY: ${{ secrets.RSK_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          test -n "${RSK_RELEASE_SIGNING_KEY}" || {
+            echo "RSK_RELEASE_SIGNING_KEY repository secret is required" >&2
+            exit 1
+          }
+          key_file="$(mktemp)"
+          trap 'rm -f "${key_file}"' EXIT
+          printf '%s\n' "${RSK_RELEASE_SIGNING_KEY}" >"${key_file}"
+          go run ./tools/releasesign sign \
+            -key "${key_file}" \
+            -file dist/SHA256SUMS.txt \
+            -out dist/SHA256SUMS.txt.sig
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          prerelease=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            prerelease="--prerelease"
+          fi
+          notes=(--generate-notes)
+          notes_file="docs/release-notes-${GITHUB_REF_NAME}.md"
+          if [[ -f "${notes_file}" ]]; then
+            notes=(--notes-file "${notes_file}")
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/rsk_* dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig \
+            --title "rsk ${GITHUB_REF_NAME}" \
+            --verify-tag \
+            "${notes[@]}" \
+            ${prerelease}
+          for asset in \
+            rsk_linux_amd64 rsk_linux_arm64 \
+            rsk_darwin_amd64 rsk_darwin_arm64 \
+            rsk_windows_amd64.exe rsk_windows_arm64.exe \
+            SHA256SUMS.txt SHA256SUMS.txt.sig
+          do
+            gh release view "${GITHUB_REF_NAME}" --json assets \
+              --jq '.assets[].name' | grep -qx "${asset}"
+          done

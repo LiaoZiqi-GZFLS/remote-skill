@@ -162,6 +162,12 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) error {
 }
 
 func (c *Client) dial(ctx context.Context, opts ConnectOptions) error {
+	// A restart must reach bridge directly so it can apply daemon options and
+	// stop the old process. A broker would just reconnect to that process.
+	if opts.Restart {
+		c.forceDirect = true
+		StopBroker(c.Host)
+	}
 	if conn, nc, ok := c.dialBroker(ctx); ok {
 		c.conn = conn
 		herr := c.handshake(ctx, opts.Restart)
@@ -193,6 +199,7 @@ func (c *Client) dial(ctx context.Context, opts ConnectOptions) error {
 		launcher = filepath.Join(filepath.Dir(launcher), "bridge.cmd")
 		flags = []string{`"` + launcher + `"`}
 	}
+	flags = append(flags, c.daemonLimitFlags()...)
 	if c.Host.Inline {
 		flags = append(flags, "--inline-sessions")
 	}
@@ -239,6 +246,16 @@ func (c *Client) dial(ctx context.Context, opts ConnectOptions) error {
 		go c.readLoop()
 	}
 	return nil
+}
+
+// daemonLimitFlags are always sent to bridge, even when the daemon already
+// exists. bridge uses them when it has to start/replace the daemon and ignores
+// them while simply forwarding to the current one.
+func (c *Client) daemonLimitFlags() []string {
+	return []string{
+		"--idle-timeout", c.Host.EffectiveIdleTimeout().String(),
+		"--max-sessions", fmt.Sprint(c.Host.EffectiveMaxSessions()),
+	}
 }
 
 // handshake greets the daemon (or the local broker) and caches host info.

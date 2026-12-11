@@ -54,30 +54,33 @@ func ReadKeeperMeta(path string) (KeeperMeta, error) {
 // outlive the daemon: that is what makes sessions persistent across daemon
 // restarts, upgrades and crashes.
 type KeeperManager struct {
-	dir     string
-	binary  string
-	logPath string
-	version string
-	shell   string
-	env     map[string]string
-	logger  *log.Logger
+	dir         string
+	binary      string
+	logPath     string
+	version     string
+	shell       string
+	env         map[string]string
+	maxSessions int
+	logger      *log.Logger
 
-	mu      sync.Mutex
-	handles map[string]*keeperHandle
+	mu       sync.Mutex
+	createMu sync.Mutex
+	handles  map[string]*keeperHandle
 }
 
 // NewKeeperManager prepares the manager. It adopts keepers that are already
 // running so a restarted daemon picks the sessions back up.
-func NewKeeperManager(dir, binary, logPath, version, shell string, env map[string]string, logger *log.Logger) *KeeperManager {
+func NewKeeperManager(dir, binary, logPath, version, shell string, env map[string]string, maxSessions int, logger *log.Logger) *KeeperManager {
 	m := &KeeperManager{
-		dir:     dir,
-		binary:  binary,
-		logPath: logPath,
-		version: version,
-		shell:   shell,
-		env:     env,
-		logger:  logger,
-		handles: map[string]*keeperHandle{},
+		dir:         dir,
+		binary:      binary,
+		logPath:     logPath,
+		version:     version,
+		shell:       shell,
+		env:         env,
+		maxSessions: maxSessions,
+		logger:      logger,
+		handles:     map[string]*keeperHandle{},
 	}
 	go m.scan()
 	return m
@@ -126,6 +129,45 @@ func (m *KeeperManager) ensure(name string, opts *SessionOptions, create bool) (
 	if !create {
 		return nil, proto.Errorf(proto.CodeNotFound, "session %q does not exist", name).
 			WithHint("start it with `rsk up <host> --session " + name + "`")
+	}
+	return m.spawnNew(name, opts)
+}
+
+// spawnNew serializes creation so concurrent session.open calls cannot race
+// past the configured session limit.
+func (m *KeeperManager) spawnNew(name string, opts *SessionOptions) (*keeperHandle, error) {
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
+	m.mu.Lock()
+	h := m.handles[name]
+	m.mu.Unlock()
+	if h != nil && !h.isClosed() && h.socketExists() {
+		return h, nil
+	}
+	if adopted, err := m.adopt(name); err == nil {
+		return adopted, nil
+	}
+	if m.maxSessions > 0 {
+		m.scan()
+		m.mu.Lock()
+		handles := make([]*keeperHandle, 0, len(m.handles))
+		for _, handle := range m.handles {
+			handles = append(handles, handle)
+		}
+		m.mu.Unlock()
+		open := 0
+		for _, handle := range handles {
+			if !handle.isClosed() && handle.socketExists() {
+				open++
+			}
+		}
+		if open >= m.maxSessions {
+			return nil, proto.Errorf(proto.CodeConflict,
+				"session limit reached (%d); stop an unused session before creating %q",
+				m.maxSessions, name).
+				WithHint("run `rsk prune <host> --dry-run`, then stop sessions with `rsk down <host> --session NAME`")
+		}
 	}
 	return m.spawn(name, opts)
 }
@@ -388,9 +430,22 @@ func (m *KeeperManager) routeSessionRequest(c *conn, env *proto.Envelope) {
 
 // kill stops one keeper and waits for it to exit.
 func (m *KeeperManager) kill(name string, force bool) error {
-	m.logf("stopping session %s (force=%v)", name, force)
+	return m.stop(name, force, true)
+}
+
+// hibernate stops a keeper while preserving its on-disk state, so using the
+// same session name later restores cwd, history, environment and scrollback.
+func (m *KeeperManager) hibernate(name string) error {
+	return m.stop(name, true, false)
+}
+
+func (m *KeeperManager) stop(name string, force, forgetState bool) error {
+	m.logf("stopping session %s (force=%v, forget_state=%v)", name, force, forgetState)
 	defer m.logf("session %s stopped", name)
-	m.removeSessionState(name)
+	if forgetState {
+		m.removeSessionState(name)
+		defer m.removeSessionState(name)
+	}
 	h, err := m.ensure(name, nil, false)
 	if err != nil {
 		m.cleanupStale(name)
@@ -398,13 +453,20 @@ func (m *KeeperManager) kill(name string, force bool) error {
 	}
 	meta, _ := ReadKeeperMeta(m.MetaPath(name))
 	// Ask the keeper to stop its session, then fall back to signals.
-	_, _ = h.call(proto.MethodSessionClose, map[string]any{"session": name}, 5*time.Second)
+	if forgetState {
+		_, _ = h.call(proto.MethodSessionClose, map[string]any{"session": name}, 5*time.Second)
+	}
 	h.close()
 	pid := meta.PID
 	if pid == 0 {
 		h.mu.Lock()
 		pid = h.pid
 		h.mu.Unlock()
+	}
+	if pid > 0 && processAlive(pid) {
+		// SIGTERM makes the keeper save state before exiting. This is also
+		// the normal path for explicit closes after session.close returns.
+		_ = terminateProcess(pid)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -476,15 +538,42 @@ func (m *KeeperManager) reapIdle(timeout time.Duration) {
 		names = append(names, name)
 	}
 	m.mu.Unlock()
-	for _, name := range names {
-		info, ok := m.info(name, false)
-		if !ok || info.Busy || info.Subscribers > 0 {
-			continue
-		}
-		if !info.LastActive.IsZero() && info.LastActive.After(cutoff) {
-			continue
-		}
-		m.logf("reaping idle session %s", name)
-		_ = m.kill(name, true)
+	workers := 8
+	if len(names) < workers {
+		workers = len(names)
 	}
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				info, ok := m.info(name, false)
+				if !ok || !sessionIdlePast(info, cutoff) {
+					continue
+				}
+				m.logf("reaping idle session %s", name)
+				if err := m.hibernate(name); err != nil {
+					m.logf("reap session %s: %v", name, err)
+				}
+			}
+		}()
+	}
+	for _, name := range names {
+		jobs <- name
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func sessionIdlePast(info SessionInfo, cutoff time.Time) bool {
+	if info.Busy || info.Subscribers > 0 {
+		return false
+	}
+	last := info.LastActive
+	if last.IsZero() {
+		last = info.StartedAt
+	}
+	return !last.IsZero() && !last.After(cutoff)
 }

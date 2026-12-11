@@ -1,0 +1,40 @@
+name: release-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-signing-secret:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify signing secret matches embedded public key
+        env:
+          RSK_RELEASE_SIGNING_KEY: ${{ secrets.RSK_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          test -n "${RSK_RELEASE_SIGNING_KEY}" || {
+            echo "RSK_RELEASE_SIGNING_KEY is missing" >&2
+            exit 1
+          }
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          printf 'release preflight  rsk_preflight\n' >"${work}/SHA256SUMS.txt"
+          printf '%s\n' "${RSK_RELEASE_SIGNING_KEY}" >"${work}/release.key"
+          go run ./tools/releasesign sign \
+            -key "${work}/release.key" \
+            -file "${work}/SHA256SUMS.txt" \
+            -out "${work}/SHA256SUMS.txt.sig"
+          go run ./tools/releasesign verify \
+            -public tools/releasesign/release-public-key.pub \
+            -file "${work}/SHA256SUMS.txt" \
+            -sig "${work}/SHA256SUMS.txt.sig"

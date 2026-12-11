@@ -54,7 +54,8 @@ func run(args []string) error {
 	sessionsDir := fs.String("sessions-dir", defaultSessionsDir(home), "directory holding session keeper sockets")
 	restart := fs.Bool("restart", false, "replace a running daemon")
 	inline := fs.Bool("inline-sessions", false, "keep sessions inside the daemon (they die with it)")
-	idle := fs.Duration("idle-timeout", 0, "close sessions unused for this long (0 disables)")
+	idle := fs.Duration("idle-timeout", daemon.DefaultIdleTimeout, "close sessions unused for this long (0 disables)")
+	maxSessions := fs.Int("max-sessions", daemon.DefaultMaxSessions, "maximum sessions on this host (0 disables)")
 	shell := fs.String("shell", "", "shell to run in sessions (default /bin/bash)")
 	wait := fs.Duration("wait", 15*time.Second, "how long to wait for the daemon to come up")
 	verbose := fs.Bool("verbose", false, "verbose logging")
@@ -79,7 +80,7 @@ func run(args []string) error {
 
 	switch cmd {
 	case "serve":
-		return serve(*socket, *logPath, *sessionsDir, *idle, *shell, env, *verbose, *inline)
+		return serve(*socket, *logPath, *sessionsDir, *idle, *maxSessions, *shell, env, *verbose, *inline)
 	case "session":
 		return runSessionKeeper(keeperOptions{
 			Name:       *name,
@@ -95,9 +96,10 @@ func run(args []string) error {
 			Verbose:    *verbose,
 		})
 	case "bridge":
-		return bridge(*socket, *logPath, *restart, *wait, *idle, *sessionsDir, *shell, env, *verbose, *inline)
+		return bridge(*socket, *logPath, *restart, *wait, *idle, *maxSessions, *sessionsDir, *shell, env, *verbose, *inline)
 	case "version", "--version", "-version":
-		fmt.Printf("rskilld %s (api %d) %s/%s go=%s\n", version.Version, proto.APIVersion, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		fmt.Printf("rskilld %s (api %d) %s/%s go=%s commit=%s build=%s\n",
+			version.Version, proto.APIVersion, runtime.GOOS, runtime.GOARCH, runtime.Version(), version.Commit, version.BuildTime)
 		return nil
 	case "selftest":
 		return selftest(*socket, *logPath, *shell, env)
@@ -106,6 +108,13 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown command %q (expected serve|bridge|selftest|stop|version)", cmd)
 	}
+}
+
+func durationLabel(d time.Duration) string {
+	if d <= 0 {
+		return "disabled"
+	}
+	return d.String()
 }
 
 func defaultSocket(home string) string {
@@ -129,7 +138,7 @@ func defaultSessionsDir(home string) string {
 	return filepath.Join(home, ".rsk", "run", "sessions")
 }
 
-func serve(socket, logPath, sessionsDir string, idle time.Duration, shell string, env map[string]string, verbose, inline bool) error {
+func serve(socket, logPath, sessionsDir string, idle time.Duration, maxSessions int, shell string, env map[string]string, verbose, inline bool) error {
 	ignoreHangup()
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		return err
@@ -168,6 +177,7 @@ func serve(socket, logPath, sessionsDir string, idle time.Duration, shell string
 		SocketPath:  socket,
 		Logger:      logger,
 		IdleTimeout: idle,
+		MaxSessions: maxSessions,
 		DefaultEnv:  env,
 		Shell:       shell,
 		Binary:      executablePath(),
@@ -179,9 +189,10 @@ func serve(socket, logPath, sessionsDir string, idle time.Duration, shell string
 	if inline {
 		logger.Printf("inline sessions enabled: sessions end with this daemon")
 	} else {
-		opts.Proxy = daemon.NewKeeperManager(sessionsDir, opts.Binary, logPath, version.Version, shell, env, logger)
+		opts.Proxy = daemon.NewKeeperManager(sessionsDir, opts.Binary, logPath, version.Version, shell, env, maxSessions, logger)
 		logger.Printf("session keepers in %s (sessions survive daemon restarts)", sessionsDir)
 	}
+	logger.Printf("session limits: idle=%s max=%d", durationLabel(idle), maxSessions)
 	srv := daemon.New(opts)
 
 	sigCh := make(chan os.Signal, 1)
@@ -211,12 +222,12 @@ func serve(socket, logPath, sessionsDir string, idle time.Duration, shell string
 	return nil
 }
 
-func bridge(socket, logPath string, restart bool, wait time.Duration, idle time.Duration, sessionsDir, shell string, env map[string]string, verbose, inline bool) error {
+func bridge(socket, logPath string, restart bool, wait time.Duration, idle time.Duration, maxSessions int, sessionsDir, shell string, env map[string]string, verbose, inline bool) error {
 	if restart {
 		_ = stopDaemon(socket)
 	}
 	if !socketAlive(socket) {
-		if err := startDetached(socket, logPath, sessionsDir, idle, shell, env, verbose, inline); err != nil {
+		if err := startDetached(socket, logPath, sessionsDir, idle, maxSessions, shell, env, verbose, inline); err != nil {
 			return err
 		}
 	}
@@ -279,7 +290,7 @@ func stopDaemon(socket string) error {
 	return nil
 }
 
-func startDetached(socket, logPath, sessionsDir string, idle time.Duration, shell string, env map[string]string, verbose, inline bool) error {
+func startDetached(socket, logPath, sessionsDir string, idle time.Duration, maxSessions int, shell string, env map[string]string, verbose, inline bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -296,11 +307,9 @@ func startDetached(socket, logPath, sessionsDir string, idle time.Duration, shel
 	}
 	defer logFile.Close()
 	args := []string{"serve", "--socket", socket, "--log", logPath, "--sessions-dir", sessionsDir}
+	args = append(args, "--idle-timeout", idle.String(), "--max-sessions", fmt.Sprint(maxSessions))
 	if inline {
 		args = append(args, "--inline-sessions")
-	}
-	if idle > 0 {
-		args = append(args, "--idle-timeout", idle.String())
 	}
 	if shell != "" {
 		args = append(args, "--shell", shell)

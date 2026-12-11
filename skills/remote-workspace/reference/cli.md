@@ -26,9 +26,17 @@ cached build still matches.
 ```
 --workspace DIR    cd into DIR and remember it for the session
 --name ALIAS       store the host under ALIAS
+--idle-timeout DUR close sessions unused for DUR (default 24h; 0 disables)
+--max-sessions N   maximum sessions on this host (default 64; 0 disables)
 --restart          restart the remote daemon (keeper sessions survive)
 --force            re-upload the daemon binary
 ```
+
+Changing either limit restarts the daemon option set automatically. Existing
+keepers survive that restart; on the next janitor pass, sessions beyond the
+idle deadline and with no running command or subscriber are stopped. The hard
+session limit applies when creating a new session, not when reusing one. Idle
+reaping preserves the session snapshot so the same name restores its context.
 
 ## rsk exec <host> [flags] -- <cmd...>
 
@@ -176,6 +184,27 @@ Prints the daemon summary, then one line per session: name, state
 (`idle`/`running`/`closed`), pid, cwd and the last command's exit code.
 `--json` returns the raw daemon info.
 
+## rsk prune <host>
+
+Stops sessions that are idle, have no live subscriber, and were last active
+before the cutoff. Busy sessions are never selected.
+
+```
+--older-than DUR   inactivity cutoff (default: the host's idle timeout)
+--dry-run          print matching sessions without stopping them
+--json             structured result with per-session success/error
+```
+
+Recommended workflow:
+
+```bash
+rsk prune devbox --older-than 24h --dry-run
+rsk prune devbox --older-than 24h
+```
+
+Prune uses the same stop operation as `rsk down --session`: the selected
+sessions are explicitly forgotten rather than hibernated.
+
 ## rsk forward <host> <spec>
 
 ```
@@ -256,6 +285,26 @@ run `rsk up <host> --restart` without `--inline`.
 * `rsk hosts` lists known hosts with platform, daemon version and last seen.
 * `rsk doctor <host>` runs ssh, upload, daemon and exec checks with timings.
 * `rsk version` prints client version and protocol API version.
+* `rsk version --check` performs a foreground GitHub Release check.
+* `RSK_NO_UPDATE_CHECK=1` disables the automatic once-per-day notice.
+
+## rsk upgrade
+
+Explicitly downloads the latest stable client matching the current OS and
+architecture. It verifies the detached `SHA256SUMS.txt.sig` with the embedded
+Ed25519 public key, checks the client SHA-256, executes the downloaded binary's
+`version` command, then installs it atomically. The previous client is retained
+as `rsk.old` or `rsk.exe.old`.
+
+```
+--dry-run          select and report the asset/checksum without installing
+--force            reinstall when the local and latest versions match
+--json             structured result
+```
+
+On Windows the verified replacement is completed by a hidden helper after the
+current process exits. Its log is placed beside `rsk.exe`. Automatic update
+checks never install anything; only this command changes the local client.
 
 ## rsk login / rsk logout
 

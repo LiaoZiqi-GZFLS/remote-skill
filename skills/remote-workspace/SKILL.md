@@ -47,6 +47,14 @@ On a Windows client, password-only hosts additionally need PuTTY
 - After a **machine reboot** the process is gone, but the next command restores
   the working directory, exported environment, shell history and recent
   scrollback from `~/.rsk/state/`.
+- New daemons default to **24h idle reaping** and a **64-session hard limit**.
+  Change these with `rsk up <host> --idle-timeout 24h --max-sessions 64`;
+  `0` disables either guard. Reaping preserves the session snapshot; explicitly
+  stopping or pruning a session forgets it.
+- `rsk` checks GitHub at most once per day in a detached process and only prints
+  a notice. It never updates itself implicitly. Use `rsk version --check` when
+  the user asks about freshness, and run `rsk upgrade` only when requested.
+  Upgrades require the release's Ed25519-signed `SHA256SUMS.txt`, not just TLS.
 - Commands run inside a pty, so output is merged and terminal-like: no
   separation between stdout and stderr, ANSI colours may appear.
 
@@ -94,6 +102,8 @@ rsk login devbox --password-stdin < secret.txt   # scripted setup
 | List / stop background jobs | `rsk ps <host>`, `rsk kill <host> <job-id>` |
 | Run on many hosts | `rsk fanout --hosts a,b -- <cmd>` (or `--all`) |
 | Sessions, daemon, uptime | `rsk status <host> [--json]` |
+| Preview / stop idle sessions | `rsk prune <host> --dry-run`; then omit `--dry-run` |
+| Check / install latest client | `rsk version --check`; `rsk upgrade` only on explicit request |
 | Expose a remote port locally | `rsk forward <host> 8080:localhost:3000 [--detach]` |
 | Let the server reach a local service | `rsk forward <host> 8080:localhost:3000 --remote` |
 | SOCKS5 proxy through the server | `rsk forward <host> --socks 1080` |
@@ -139,9 +149,9 @@ rsk login devbox --password-stdin < secret.txt   # scripted setup
    that need a real terminal (sudo password prompts, top, editors).
 11. **Do not restart sessions to fix a daemon.** If the daemon dies (crash,
    upgrade, `rsk down`), just run the next command: the same shell, cwd and
-   running jobs are still there. Only explicit `--session NAME`,
-   `--kill-sessions` or `--purge` ends sessions, and those forget the saved
-   environment too.
+    running jobs are still there. Explicit `--session NAME`, `--kill-sessions`
+    or `--purge` forgets the saved environment; otherwise an idle TTL may
+    hibernate a session while preserving its snapshot.
 12. **Check before assuming.** `rsk status <host> --json` shows sessions, cwd,
     busy state and the last command's exit code.
 13. **Know which flags stick.** `--session` selects the session for this call;
@@ -157,6 +167,14 @@ rsk login devbox --password-stdin < secret.txt   # scripted setup
     forwarding work; each plain command starts one PowerShell process (pass
     `--no-profile` for speed). `rsk sh`, `exec --detach`, `ps` and `kill` are
     not supported yet, but `rsk exec --tty` works through ConPTY.
+16. **Close temporary sessions.** A named keeper is a real persistent process,
+    not a lightweight label. Reuse `main` or a small set of named sessions for
+    related work, and run `rsk down <host> --session NAME` when a one-off
+    parallel session is finished. `rsk down` alone intentionally leaves every
+    session running.
+17. **Do not self-upgrade unprompted.** A printed update notice is informational.
+    Run `rsk upgrade --dry-run` first when the user asks to upgrade, then
+    `rsk upgrade`; never invent a different download URL or mix releases.
 
 ## Recipes
 
@@ -225,6 +243,7 @@ rsk logs devbox --tail 8000                 # what the session itself printed
 | `Host key verification failed` | run `ssh <user@host>` once here to accept the key |
 | `Permission denied (publickey,password)` | `rsk login <host>` (password-only hosts) |
 | `session is busy` | something is still running: `rsk status <host>`, `rsk logs <host>`, or use another session |
+| `session limit reached` | inspect with `rsk status <host>`; preview cleanup with `rsk prune <host> --dry-run --older-than 24h` |
 | `timed_out: true` | the command exceeded `--timeout`; raise it or use `--detach` |
 | `unfinished: true` | the command ignored SIGINT/TERM/KILL; inspect from another session with `rsk exec <host> --session diag -- ps -ef` |
 | `read` reports `truncated: true` | continue from `next_offset`, raise `--limit`/`--max-bytes`, or download with `get` |

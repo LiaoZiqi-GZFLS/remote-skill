@@ -1,14 +1,16 @@
 # Build rsk (local CLI, with the remote daemon embedded) plus a local rskilld
 # for debugging.
 #
-#   pwsh build.ps1                 # pack every platform, build host client
+#   pwsh build.ps1                 # build supported client platforms + host client
+#   pwsh build.ps1 -All            # embed every remote daemon platform
 #   pwsh build.ps1 -Platforms linux/amd64,linux/arm64
 #   pwsh build.ps1 -SkipPack       # reuse the binaries already embedded
 param(
     [string]$Platforms = "",
     [switch]$SkipPack,
     [string]$Version = "",
-    [switch]$All
+    [switch]$All,
+    [string]$SigningKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,17 +38,27 @@ if (-not $Version) {
     $Version = $line.Matches[0].Groups[1].Value
 }
 Write-Host "version $Version  toolchain $go" -ForegroundColor Cyan
+$commit = $env:GITHUB_SHA
+if (-not $commit) {
+    $commit = (& git rev-parse HEAD 2>$null)
+}
+if (-not $commit) { $commit = "dev" }
+$commit = "$commit".Trim()
+if (-not $env:GITHUB_SHA -and (& git status --porcelain 2>$null)) {
+    $commit = "$commit-dirty"
+}
+$buildTime = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 if (-not $SkipPack) {
-    $packArgs = @("run", "./tools/pack")
+    $packArgs = @("run", "./tools/pack", "-commit", $commit, "-build-time", $buildTime)
     if ($Platforms) { $packArgs += @("-platforms", $Platforms) }
-    elseif (-not $All) { $packArgs += @("-platforms", "linux/amd64,linux/arm64,darwin/arm64,darwin/amd64,windows/amd64") }
+    elseif (-not $All) { $packArgs += @("-platforms", "linux/amd64,linux/arm64,darwin/arm64,darwin/amd64,windows/amd64,windows/arm64") }
     & $go @packArgs
     if ($LASTEXITCODE -ne 0) { throw "pack failed" }
 }
 
 New-Item -ItemType Directory -Force (Join-Path $root "dist") | Out-Null
-$ld = "-X remote-skill/internal/version.Version=$Version"
+$ld = "-X remote-skill/internal/version.Version=$Version -X remote-skill/internal/version.Commit=$commit -X remote-skill/internal/version.BuildTime=$buildTime"
 
 & $go build -trimpath -ldflags $ld -o (Join-Path $root "dist\rsk.exe") ./cmd/rsk
 if ($LASTEXITCODE -ne 0) { throw "building rsk failed" }
@@ -55,7 +67,11 @@ if ($LASTEXITCODE -ne 0) { throw "building rskilld failed" }
 
 $targets = @(
     @{ OS = "linux"; Arch = "amd64"; Ext = "" },
-    @{ OS = "darwin"; Arch = "arm64"; Ext = "" }
+    @{ OS = "linux"; Arch = "arm64"; Ext = "" },
+    @{ OS = "darwin"; Arch = "amd64"; Ext = "" },
+    @{ OS = "darwin"; Arch = "arm64"; Ext = "" },
+    @{ OS = "windows"; Arch = "amd64"; Ext = ".exe" },
+    @{ OS = "windows"; Arch = "arm64"; Ext = ".exe" }
 )
 foreach ($t in $targets) {
     $env:GOOS = $t.OS; $env:GOARCH = $t.Arch; $env:CGO_ENABLED = "0"
@@ -64,6 +80,19 @@ foreach ($t in $targets) {
     if ($LASTEXITCODE -ne 0) { throw "cross build $($t.OS)/$($t.Arch) failed" }
 }
 Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
+
+$checksumLines = Get-ChildItem (Join-Path $root "dist") -File |
+    Where-Object { $_.Name -like "rsk_*" } |
+    Sort-Object Name |
+    ForEach-Object {
+        $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $($_.Name)"
+    }
+Set-Content -Path (Join-Path $root "dist\SHA256SUMS.txt") -Value $checksumLines -Encoding ascii
+if ($SigningKey) {
+    & $go run ./tools/releasesign sign -key $SigningKey -file (Join-Path $root "dist\SHA256SUMS.txt") -out (Join-Path $root "dist\SHA256SUMS.txt.sig")
+    if ($LASTEXITCODE -ne 0) { throw "signing release checksums failed" }
+}
 
 Get-ChildItem (Join-Path $root "dist") | Sort-Object Name |
     Format-Table Name, @{ Label = "MiB"; Expression = { [math]::Round($_.Length / 1MB, 2) } }

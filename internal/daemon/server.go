@@ -23,25 +23,37 @@ import (
 	"remote-skill/internal/version"
 )
 
+const (
+	// DefaultIdleTimeout keeps abandoned one-off sessions from accumulating
+	// forever while leaving actively used persistent workspaces alone.
+	DefaultIdleTimeout = 24 * time.Hour
+	// DefaultMaxSessions is a hard backstop against parallel-session fan-out.
+	DefaultMaxSessions = 64
+)
+
 // HostInfo describes the daemon and its host.
 type HostInfo struct {
-	Version   string        `json:"version"`
-	API       int           `json:"api"`
-	OS        string        `json:"os"`
-	Arch      string        `json:"arch"`
-	User      string        `json:"user"`
-	Home      string        `json:"home"`
-	Hostname  string        `json:"hostname"`
-	PID       int           `json:"pid"`
-	StartedAt time.Time     `json:"started_at"`
-	UptimeSec int64         `json:"uptime_sec"`
-	Socket    string        `json:"socket"`
-	Shell     string        `json:"shell"`
-	GoVersion string        `json:"go_version"`
-	Kernel    string        `json:"kernel,omitempty"`
-	Binary    string        `json:"binary,omitempty"`
-	BinarySHA string        `json:"binary_sha,omitempty"`
-	Sessions  []SessionInfo `json:"sessions"`
+	Version        string        `json:"version"`
+	API            int           `json:"api"`
+	OS             string        `json:"os"`
+	Arch           string        `json:"arch"`
+	User           string        `json:"user"`
+	Home           string        `json:"home"`
+	Hostname       string        `json:"hostname"`
+	PID            int           `json:"pid"`
+	StartedAt      time.Time     `json:"started_at"`
+	UptimeSec      int64         `json:"uptime_sec"`
+	Socket         string        `json:"socket"`
+	Shell          string        `json:"shell"`
+	GoVersion      string        `json:"go_version"`
+	Commit         string        `json:"commit,omitempty"`
+	BuildTime      string        `json:"build_time,omitempty"`
+	Kernel         string        `json:"kernel,omitempty"`
+	Binary         string        `json:"binary,omitempty"`
+	BinarySHA      string        `json:"binary_sha,omitempty"`
+	IdleTimeoutSec int64         `json:"idle_timeout_sec"`
+	MaxSessions    int           `json:"max_sessions"`
+	Sessions       []SessionInfo `json:"sessions"`
 }
 
 // Options configures a Server.
@@ -49,6 +61,7 @@ type Options struct {
 	SocketPath  string
 	Logger      *log.Logger
 	IdleTimeout time.Duration
+	MaxSessions int
 	DefaultEnv  map[string]string
 	Shell       string
 	// Keeper holds the single session this process serves; when set the
@@ -133,23 +146,27 @@ func (s *Server) Info() HostInfo {
 	s.mu.Unlock()
 	sortSessions(sessions)
 	return HostInfo{
-		Version:   version.Version,
-		API:       proto.APIVersion,
-		OS:        runtime.GOOS,
-		Arch:      runtime.GOARCH,
-		User:      s.user,
-		Home:      s.home,
-		Hostname:  s.hostname,
-		PID:       os.Getpid(),
-		StartedAt: s.startedAt,
-		UptimeSec: int64(time.Since(s.startedAt).Seconds()),
-		Socket:    s.opts.SocketPath,
-		Shell:     os.Getenv("SHELL"),
-		GoVersion: runtime.Version(),
-		Kernel:    kernelRelease(),
-		Binary:    s.opts.Binary,
-		BinarySHA: s.opts.BinarySHA,
-		Sessions:  sessions,
+		Version:        version.Version,
+		API:            proto.APIVersion,
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		User:           s.user,
+		Home:           s.home,
+		Hostname:       s.hostname,
+		PID:            os.Getpid(),
+		StartedAt:      s.startedAt,
+		UptimeSec:      int64(time.Since(s.startedAt).Seconds()),
+		Socket:         s.opts.SocketPath,
+		Shell:          os.Getenv("SHELL"),
+		GoVersion:      runtime.Version(),
+		Commit:         version.Commit,
+		BuildTime:      version.BuildTime,
+		Kernel:         kernelRelease(),
+		Binary:         s.opts.Binary,
+		BinarySHA:      s.opts.BinarySHA,
+		IdleTimeoutSec: int64(s.opts.IdleTimeout.Seconds()),
+		MaxSessions:    s.opts.MaxSessions,
+		Sessions:       sessions,
 	}
 }
 
@@ -313,6 +330,15 @@ func (s *Server) session(name string, create bool, opts *SessionOptions) (*Sessi
 	} else if ok {
 		previous = sess
 	}
+	if previous == nil && s.opts.MaxSessions > 0 {
+		if s.openSessionCountLocked() >= s.opts.MaxSessions {
+			s.mu.Unlock()
+			return nil, proto.Errorf(proto.CodeConflict,
+				"session limit reached (%d); stop an unused session before creating %q",
+				s.opts.MaxSessions, name).
+				WithHint("run `rsk prune <host> --dry-run`, then stop sessions with `rsk down <host> --session NAME`")
+		}
+	}
 	s.mu.Unlock()
 
 	o := SessionOptions{Name: name}
@@ -354,6 +380,17 @@ func (s *Server) session(name string, create bool, opts *SessionOptions) (*Sessi
 		s.log.Printf("session %s was recreated after its shell exited", name)
 	}
 	return sess, nil
+}
+
+// openSessionCountLocked counts live sessions while s.mu is held.
+func (s *Server) openSessionCountLocked() int {
+	open := 0
+	for _, sess := range s.sessions {
+		if !sess.Info().Closed {
+			open++
+		}
+	}
+	return open
 }
 
 func (s *Server) dropSession(name string) {
@@ -621,6 +658,8 @@ func (c *conn) handleRequest(env *proto.Envelope) {
 			c.respond(env.ID, c.srv.Info())
 		case proto.MethodSessionClose:
 			c.handleSessionClose(env)
+		case proto.MethodSessionTerminate:
+			c.handleSessionTerminate(env)
 		case proto.MethodExec:
 			c.handleExec(req, env)
 		case proto.MethodExecTTY:
@@ -728,6 +767,35 @@ func (c *conn) handleSessionClose(env *proto.Envelope) {
 	c.srv.dropSession(sess.Name())
 	_ = sess.Terminate()
 	c.respond(env.ID, map[string]any{"session": sess.Name(), "closed": true})
+}
+
+func (c *conn) handleSessionTerminate(env *proto.Envelope) {
+	var p struct {
+		Session string `json:"session"`
+	}
+	if err := env.DecodeParams(&p); err != nil {
+		c.fail(env.ID, proto.Errorf(proto.CodeBadRequest, "bad params: %v", err))
+		return
+	}
+	if p.Session == "" {
+		p.Session = "main"
+	}
+	if c.srv.opts.Proxy != nil {
+		if err := c.srv.opts.Proxy.kill(p.Session, true); err != nil {
+			c.fail(env.ID, asProto(err))
+			return
+		}
+		c.respond(env.ID, map[string]any{"session": p.Session, "terminated": true})
+		return
+	}
+	sess, err := c.srv.session(p.Session, false, nil)
+	if err != nil {
+		c.fail(env.ID, asProto(err))
+		return
+	}
+	c.srv.dropSession(sess.Name())
+	_ = sess.Terminate()
+	c.respond(env.ID, map[string]any{"session": sess.Name(), "terminated": true})
 }
 
 func (c *conn) handleExec(req *request, env *proto.Envelope) {

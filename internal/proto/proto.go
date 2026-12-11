@@ -53,6 +53,7 @@ const (
 	MethodSessionOpen       = "session.open"
 	MethodSessionList       = "session.list"
 	MethodSessionClose      = "session.close"
+	MethodSessionTerminate  = "session.terminate"
 	MethodSessionAttach     = "session.attach"
 	MethodSessionResize     = "session.resize"
 	MethodSessionSignal     = "session.signal"
